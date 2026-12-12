@@ -1,0 +1,1499 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+permissions: write-all
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Record RDP Start Timestamp
+        shell: pwsh
+        run: |
+          $startUtc = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          New-Item -Path "HKLM:\SOFTWARE\AhmadRDPHub" -Force | Out-Null
+          New-ItemProperty -Path "HKLM:\SOFTWARE\AhmadRDPHub" -Name "StartUnix" -Value $startUtc -PropertyType QWord -Force | Out-Null
+          New-ItemProperty -Path "HKLM:\SOFTWARE\AhmadRDPHub" -Name "MaxMinutes" -Value 360 -PropertyType DWord -Force | Out-Null
+
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      - name: Set Password for Main GitHub User (runneradmin)
+        run: |
+          secedit /export /cfg C:\secpol.cfg
+          (Get-Content C:\secpol.cfg) -replace 'PasswordComplexity = 1', 'PasswordComplexity = 0' | Set-Content C:\secpol.cfg
+          (Get-Content C:\secpol.cfg) -replace 'MinimumPasswordLength = \d+', 'MinimumPasswordLength = 0' | Set-Content C:\secpol.cfg
+          secedit /configure /db C:\windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY
+          Remove-Item C:\secpol.cfg -Force
+
+          $username = "runneradmin"
+          $password = "1"
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          Set-LocalUser -Name $username -Password $securePass
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue
+
+          echo "RDP_CREDS=User: $username | Password: $password" >> $env:GITHUB_ENV
+
+      - name: Apply Anti-Sleep Settings
+        run: |
+          powercfg -change -monitor-timeout-ac 0
+          powercfg -change -monitor-timeout-dc 0
+          powercfg -change -standby-timeout-ac 0
+          powercfg -change -standby-timeout-dc 0
+          powercfg -h off
+
+      - name: Install Browser Policies, Force-Install Chrome Extensions & Edge Extensions
+        run: |
+          $chromePath = "HKLM:\SOFTWARE\Policies\Google\Chrome"
+          if (-not (Test-Path $chromePath)) { New-Item -Path $chromePath -Force | Out-Null }
+
+          New-ItemProperty -Path $chromePath -Name "DefaultGeolocationSetting" -Value 2 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $chromePath -Name "PasswordManagerEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
+
+          $passBlockPath = "$chromePath\PasswordManagerBlocklist"
+          if (-not (Test-Path $passBlockPath)) { New-Item -Path $passBlockPath -Force | Out-Null }
+          New-ItemProperty -Path $passBlockPath -Name "1" -Value "instarem.com" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $passBlockPath -Name "2" -Value "*.instarem.com" -PropertyType String -Force | Out-Null
+
+          # Force-install 3 extensions in Chrome (No "Action Required" prompt)
+          $chromeExtPolicyPath = "$chromePath\ExtensionInstallForcelist"
+          if (-not (Test-Path $chromeExtPolicyPath)) { New-Item -Path $chromeExtPolicyPath -Force | Out-Null }
+          $crxUrl = "https://clients2.google.com/service/update2/crx"
+          New-ItemProperty -Path $chromeExtPolicyPath -Name "1" -Value "lfkgcfakbpblpflbjanpoaipofoodnen;$crxUrl" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $chromeExtPolicyPath -Name "2" -Value "bjilljlpencdcpihofiobpnfgcakfdbe;$crxUrl" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $chromeExtPolicyPath -Name "3" -Value "mpbjkejclgfgadiemmefgebjfooflfhl;$crxUrl" -PropertyType String -Force | Out-Null
+
+          $edgePath = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist"
+          if (-not (Test-Path $edgePath)) { New-Item -Path $edgePath -Force | Out-Null }
+          New-ItemProperty -Path $edgePath -Name "1" -Value "pciakllldcajllepkbbihkmfkikheffb;https://edge.microsoft.com/extensionwebstorebase/v1/crx" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $edgePath -Name "2" -Value "gmgoamodcdcjnbaobigkjelfplakmdhh;https://edge.microsoft.com/extensionwebstorebase/v1/crx" -PropertyType String -Force | Out-Null
+
+      - name: Download Residential VPN Setup to Desktop
+        shell: pwsh
+        run: |
+          $vpnOutPath = "C:\Users\Public\Desktop\ResidentialVpn-1.0.12-Full-LAB-Setup.exe"
+          curl.exe -s -L "https://drive.usercontent.google.com/download?id=1jH5r15_trC9y6U062bNKHQTJtW1Dh6hP&export=download&confirm=t" -o "$vpnOutPath"
+          if ((Test-Path $vpnOutPath) -and ((Get-Item $vpnOutPath).Length -gt 0)) {
+              Write-Host "Setup file placed on Desktop: $vpnOutPath"
+          } else {
+              Write-Warning "VPN setup download nahi ho saka."
+          }
+
+      - name: Install Macro Recorder, Configure Registry & Move Specific File
+        shell: pwsh
+        run: |
+          $desktopPath = "C:\Users\Public\Desktop"
+          $rarPath = "$desktopPath\ahmad.rar"
+          $extractPath = "$desktopPath\ahmad_extracted"
+
+          $directUrl = "https://drive.usercontent.google.com/download?id=1ADfqyxHUGgvlrgPJQA1weJ7pRiTM47wm&export=download&authuser=0"
+
+          Write-Host "Downloading Macro Recorder..."
+          Invoke-WebRequest -Uri $directUrl -OutFile $rarPath
+
+          if (Test-Path $rarPath) { & "C:\Program Files\7-Zip\7z.exe" x $rarPath -o"$extractPath" -y }
+
+          Write-Host "Installing Macro Recorder Setup..."
+          $installerPath = "$extractPath\MacroRecorderSetup.exe"
+          if (Test-Path $installerPath) {
+              Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/quiet", "/NORESTART" -Wait
+          }
+
+          Write-Host "Registering Macro Recorder with Keys 113 and 112..."
+          $regPath = "HKCU:\SOFTWARE\Jitbit\Macro Recorder"
+          if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
+
+          $serialKey = "HGCNNGujba4SdhQELI56YkubWcJe4MMhOw6mrqdA3WdWKp63lGmQgQSw"
+          New-ItemProperty -Path $regPath -Name "Email" -Value "1" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "Code" -Value $serialKey -PropertyType String -Force | Out-Null
+
+          New-ItemProperty -Path $regPath -Name "AbortPlayKey" -Value 113 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "AbortPlayKeyMod" -Value 0 -PropertyType DWORD -Force | Out-Null
+
+          New-ItemProperty -Path $regPath -Name "PausePlayKey" -Value 112 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "PausePlayKeyMod" -Value 0 -PropertyType DWORD -Force | Out-Null
+
+          New-ItemProperty -Path $regPath -Name "NumberOfPlaybacks" -Value 0 -PropertyType DWORD -Force | Out-Null
+
+          Write-Host "Moving 'gg in.mcr' file to Desktop..."
+          $targetFile = "$extractPath\gg in.mcr"
+          if (Test-Path $targetFile) {
+              Move-Item -Path $targetFile -Destination $desktopPath -Force
+              Write-Host "Successfully moved 'gg in.mcr' to Desktop!"
+          } else {
+              Write-Warning "File 'gg in.mcr' not found in $extractPath!"
+          }
+
+          if (Test-Path $rarPath) {
+              Remove-Item -Path $rarPath -Force -ErrorAction SilentlyContinue
+              Write-Host "Deleted ahmad.rar from Desktop!"
+          }
+
+          if (Test-Path $extractPath) {
+              Remove-Item -Path $extractPath -Recurse -Force -ErrorAction SilentlyContinue
+              Write-Host "Deleted ahmad_extracted folder from Desktop!"
+          }
+
+          Write-Host "Downloading and Installing AnyDesk..."
+          $anydeskUrl = "https://download.anydesk.com/AnyDesk.exe"
+          $anydeskPath = "$env:TEMP\AnyDesk.exe"
+
+          Invoke-WebRequest -Uri $anydeskUrl -OutFile $anydeskPath
+
+          Start-Process -FilePath $anydeskPath -ArgumentList "--install", "C:\AnyDesk", "--silent", "--create-desktop-icon" -Wait
+
+          Start-Sleep -Seconds 10
+
+          Write-Host "Setting AnyDesk Password for Unattended Access..."
+          cmd.exe /c "echo 1233aassA@ | C:\AnyDesk\AnyDesk.exe --set-password"
+
+      - name: Set .mcr Default File Association
+        shell: pwsh
+        run: |
+          $exePath = "C:\Program Files (x86)\MacroRecorder\MacroRecorder.exe"
+          if (-not (Test-Path $exePath)) { $exePath = "C:\Program Files\MacroRecorder\MacroRecorder.exe" }
+
+          New-Item -Path "Registry::HKEY_CLASSES_ROOT\.mcr" -Force | Out-Null
+          Set-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\.mcr" -Name "(Default)" -Value "MacroRecorderFile" -Force
+          New-Item -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\DefaultIcon" -Force | Out-Null
+          Set-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\DefaultIcon" -Name "(Default)" -Value "`"$exePath`",0" -Force
+          New-Item -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\shell\open\command" -Force | Out-Null
+          Set-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\shell\open\command" -Name "(Default)" -Value "`"$exePath`" `"%1`"" -Force
+
+      - name: Build Desktop GUI EXE Tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $desktop = "C:\Users\Public\Desktop"
+
+          # 1. Chrome_Profiles.exe
+          $chromeCs = @'
+          using System;
+          using System.IO;
+          using System.Diagnostics;
+          using System.Drawing;
+          using System.Windows.Forms;
+
+          public class ChromeProfileForm : Form {
+              private TextBox txtStart;
+              private TextBox txtEnd;
+              private Button btnCreate;
+              private Button btnDelete;
+              private Label lblStatus;
+              private string baseDir = @"C:\ChromeProfiles";
+
+              public ChromeProfileForm() {
+                  this.Text = "Chrome Profile Manager";
+                  this.Size = new Size(380, 245);
+                  this.BackColor = Color.White;
+                  this.FormBorderStyle = FormBorderStyle.FixedSingle;
+                  this.MaximizeBox = false;
+                  this.StartPosition = FormStartPosition.CenterScreen;
+                  this.Font = new Font("Segoe UI", 9.5f);
+
+                  Label lblStart = new Label() { Text = "Start #:", Location = new Point(24, 22), AutoSize = true };
+                  txtStart = new TextBox() { Location = new Point(82, 19), Width = 75, Text = "1" };
+
+                  Label lblEnd = new Label() { Text = "End #:", Location = new Point(170, 22), AutoSize = true };
+                  txtEnd = new TextBox() { Location = new Point(220, 19), Width = 115, Text = "50" };
+
+                  btnCreate = new Button() {
+                      Text = "Create Profiles",
+                      Location = new Point(24, 56),
+                      Width = 311,
+                      Height = 32,
+                      BackColor = Color.FromArgb(37, 99, 235),
+                      ForeColor = Color.White,
+                      FlatStyle = FlatStyle.Flat,
+                      Cursor = Cursors.Hand
+                  };
+                  btnCreate.FlatAppearance.BorderSize = 0;
+                  btnCreate.Click += BtnCreate_Click;
+
+                  btnDelete = new Button() {
+                      Text = "Delete All Created Profiles",
+                      Location = new Point(24, 98),
+                      Width = 311,
+                      Height = 32,
+                      BackColor = Color.FromArgb(220, 38, 38),
+                      ForeColor = Color.White,
+                      FlatStyle = FlatStyle.Flat,
+                      Cursor = Cursors.Hand
+                  };
+                  btnDelete.FlatAppearance.BorderSize = 0;
+                  btnDelete.Click += BtnDelete_Click;
+
+                  lblStatus = new Label() {
+                      Text = "Ready (Supports 500+ profiles cleanly)",
+                      Location = new Point(24, 144),
+                      Width = 315,
+                      Height = 42,
+                      ForeColor = Color.DimGray
+                  };
+
+                  this.Controls.AddRange(new Control[] { lblStart, txtStart, lblEnd, txtEnd, btnCreate, btnDelete, lblStatus });
+              }
+
+              private void BtnCreate_Click(object sender, EventArgs e) {
+                  int startNum, endNum;
+                  if (!int.TryParse(txtStart.Text.Trim(), out startNum) || !int.TryParse(txtEnd.Text.Trim(), out endNum) || startNum <= 0 || endNum < startNum) {
+                      MessageBox.Show("Sahi Start aur End number likhein (maslan 1 se 500).", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                      return;
+                  }
+                  string chromeExe = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
+                  if (!File.Exists(chromeExe)) chromeExe = @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe";
+
+                  string scFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "Chrome_Profiles");
+                  string psFile = Path.Combine(Path.GetTempPath(), "make_profiles_batch.ps1");
+
+                  string psCode =
+                      "$chrome = '" + chromeExe.Replace("'", "''") + "';\r\n" +
+                      "$base = '" + baseDir.Replace("'", "''") + "';\r\n" +
+                      "$scDir = '" + scFolder.Replace("'", "''") + "';\r\n" +
+                      "if (!(Test-Path $base)) { New-Item -ItemType Directory -Path $base -Force | Out-Null };\r\n" +
+                      "if (!(Test-Path $scDir)) { New-Item -ItemType Directory -Path $scDir -Force | Out-Null };\r\n" +
+                      "$ws = New-Object -ComObject WScript.Shell;\r\n" +
+                      "for ($i = " + startNum + "; $i -le " + endNum + "; $i++) {\r\n" +
+                      "  $pDir = Join-Path $base ('Profile_' + $i);\r\n" +
+                      "  if (!(Test-Path $pDir)) { New-Item -ItemType Directory -Path $pDir -Force | Out-Null };\r\n" +
+                      "  $lnk = $ws.CreateShortcut((Join-Path $scDir ('Chrome_' + $i + '.lnk')));\r\n" +
+                      "  $lnk.TargetPath = $chrome;\r\n" +
+                      "  $lnk.Arguments = '--user-data-dir=\"' + $pDir + '\" --no-first-run --no-default-browser-check';\r\n" +
+                      "  $lnk.IconLocation = $chrome + ',0';\r\n" +
+                      "  $lnk.Save();\r\n" +
+                      "}\r\n";
+
+                  File.WriteAllText(psFile, psCode, System.Text.Encoding.UTF8);
+
+                  ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + psFile + "\"") {
+                      CreateNoWindow = true,
+                      UseShellExecute = false
+                  };
+                  Process.Start(psi).WaitForExit();
+                  try { File.Delete(psFile); } catch { }
+
+                  int totalMade = (endNum - startNum + 1);
+                  lblStatus.ForeColor = Color.ForestGreen;
+                  lblStatus.Text = totalMade + " profiles ready in Desktop\\Chrome_Profiles!";
+              }
+
+              private void BtnDelete_Click(object sender, EventArgs e) {
+                  DialogResult res = MessageBox.Show("Kya aap waqai apni banayi hui saari Chrome Profiles delete karna chahte hain?", "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                  if (res != DialogResult.Yes) return;
+
+                  string cmd = "taskkill /F /IM chrome.exe >nul 2>&1 & timeout /t 1 /nobreak >nul & " +
+                               "if exist \"C:\\ChromeProfiles\" rmdir /s /q \"C:\\ChromeProfiles\" & " +
+                               "if exist \"%USERPROFILE%\\Desktop\\Chrome_Profiles\" rmdir /s /q \"%USERPROFILE%\\Desktop\\Chrome_Profiles\" & " +
+                               "del /q \"%USERPROFILE%\\Desktop\\Chrome Profile *.lnk\" >nul 2>&1 & " +
+                               "del /q \"C:\\Users\\Public\\Desktop\\Chrome Profile *.lnk\" >nul 2>&1";
+                  ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c " + cmd) { CreateNoWindow = true, UseShellExecute = false };
+                  Process.Start(psi).WaitForExit();
+                  lblStatus.ForeColor = Color.Firebrick;
+                  lblStatus.Text = "Created Chrome Profiles delete ho gayi hain!";
+              }
+
+              [STAThread]
+              public static void Main() {
+                  Application.EnableVisualStyles();
+                  Application.Run(new ChromeProfileForm());
+              }
+          }
+          '@
+          Set-Content -Path "C:\cp.cs" -Value $chromeCs -Encoding UTF8
+          & $csc /nologo /target:winexe /out:"$desktop\Chrome_Profiles.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll "C:\cp.cs"
+          if ($LASTEXITCODE -ne 0) { throw "Chrome_Profiles.exe failed" }
+
+          # 2. Download_Browsers.exe
+          $browsersCs = @'
+          using System;
+          using System.IO;
+          using System.Diagnostics;
+          using System.Drawing;
+          using System.Threading.Tasks;
+          using System.Windows.Forms;
+
+          public class DownloadBrowsersForm : Form {
+              private Button btnDownload;
+              private ProgressBar progressBar;
+              private Label lblStatus;
+              private string desktopDir = @"C:\Users\Public\Desktop";
+              private string fileId = "1Zz3xaVB-OTNWpCSyqW8Mv-JTeRLjA9Ub";
+
+              public DownloadBrowsersForm() {
+                  this.Text = "Browser Downloader";
+                  this.Size = new Size(380, 200);
+                  this.BackColor = Color.White;
+                  this.FormBorderStyle = FormBorderStyle.FixedSingle;
+                  this.MaximizeBox = false;
+                  this.StartPosition = FormStartPosition.CenterScreen;
+                  this.Font = new Font("Segoe UI", 9.5f);
+
+                  btnDownload = new Button() {
+                      Text = "Download Browsers",
+                      Location = new Point(30, 25),
+                      Width = 305,
+                      Height = 36,
+                      BackColor = Color.FromArgb(22, 163, 74),
+                      ForeColor = Color.White,
+                      FlatStyle = FlatStyle.Flat
+                  };
+                  btnDownload.FlatAppearance.BorderSize = 0;
+                  btnDownload.Click += BtnDownload_Click;
+
+                  progressBar = new ProgressBar() {
+                      Location = new Point(30, 78),
+                      Width = 305,
+                      Height = 22,
+                      Minimum = 0,
+                      Maximum = 100,
+                      Value = 0
+                  };
+
+                  lblStatus = new Label() {
+                      Text = "Ready to download & extract on Desktop",
+                      Location = new Point(30, 112),
+                      Width = 305,
+                      Height = 35,
+                      ForeColor = Color.DimGray
+                  };
+
+                  this.Controls.AddRange(new Control[] { btnDownload, progressBar, lblStatus });
+              }
+
+              private async void BtnDownload_Click(object sender, EventArgs e) {
+                  btnDownload.Enabled = false;
+                  string rarPath = Path.Combine(desktopDir, "Browsers.rar");
+
+                  try {
+                      lblStatus.ForeColor = Color.Black;
+                      lblStatus.Text = "Preparing downloader (gdown)...";
+                      progressBar.Value = 15;
+                      await RunHiddenAsync("python", "-m pip install -q gdown");
+
+                      lblStatus.Text = "Downloading Browsers.rar to Desktop...";
+                      progressBar.Value = 35;
+                      await RunHiddenAsync("python", "-m gdown \"" + fileId + "\" -O \"" + rarPath + "\"");
+
+                      if (!File.Exists(rarPath)) {
+                          lblStatus.ForeColor = Color.Red;
+                          lblStatus.Text = "Download failed! Link check karein.";
+                          progressBar.Value = 0;
+                          btnDownload.Enabled = true;
+                          return;
+                      }
+
+                      lblStatus.Text = "Extracting on Desktop...";
+                      progressBar.Value = 75;
+                      await RunHiddenAsync(@"C:\Program Files\7-Zip\7z.exe", "x \"" + rarPath + "\" -o\"" + desktopDir + "\" -y");
+
+                      lblStatus.Text = "Cleaning up Browsers.rar...";
+                      progressBar.Value = 90;
+                      if (File.Exists(rarPath)) File.Delete(rarPath);
+
+                      progressBar.Value = 100;
+                      lblStatus.ForeColor = Color.ForestGreen;
+                      lblStatus.Text = "Done! Browsers folder Desktop par extract ho gaya hai.";
+                  } catch (Exception ex) {
+                      lblStatus.ForeColor = Color.Red;
+                      lblStatus.Text = "Error: " + ex.Message;
+                  }
+                  btnDownload.Enabled = true;
+              }
+
+              private Task RunHiddenAsync(string exe, string args) {
+                  return Task.Run(() => {
+                      ProcessStartInfo psi = new ProcessStartInfo(exe, args) {
+                          CreateNoWindow = true,
+                          UseShellExecute = false
+                      };
+                      Process p = Process.Start(psi);
+                      p.WaitForExit();
+                  });
+              }
+
+              [STAThread]
+              public static void Main() {
+                  Application.EnableVisualStyles();
+                  Application.Run(new DownloadBrowsersForm());
+              }
+          }
+          '@
+          Set-Content -Path "C:\db.cs" -Value $browsersCs -Encoding UTF8
+          & $csc /nologo /target:winexe /out:"$desktop\Download_Browsers.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll "C:\db.cs"
+          if ($LASTEXITCODE -ne 0) { throw "Download_Browsers.exe failed" }
+
+          # 3. Chrome_Extensions.exe (Only Optional Extensions + Custom Links)
+          $extCs = @'
+          using System;
+          using System.Collections.Generic;
+          using System.Drawing;
+          using System.IO;
+          using System.Linq;
+          using System.Net;
+          using System.Text;
+          using System.Text.RegularExpressions;
+          using System.Threading.Tasks;
+          using System.Windows.Forms;
+          using Microsoft.Win32;
+
+          public class ExtensionItem {
+              public string Id { get; set; }
+              public string Name { get; set; }
+              public bool IsCustom { get; set; }
+          }
+
+          public class ChromeExtensionManagerForm : Form {
+              private ComboBox cmbTarget;
+              private Panel pnlPresetList;
+              private TextBox txtCustomLinks;
+              private Button btnInstallCustom;
+              private Panel pnlCustomList;
+              private Label lblStatus;
+              private Button btnRefresh;
+
+              private string profilesRoot = @"C:\ChromeProfiles";
+              private string customStoreFile;
+              private List<ExtensionItem> presetExtensions;
+              private List<ExtensionItem> customExtensions = new List<ExtensionItem>();
+
+              private const string UpdateUrl = "https://clients2.google.com/service/update2/crx";
+
+              public ChromeExtensionManagerForm() {
+                  ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                  string appDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AhmadChromeExtMgr");
+                  Directory.CreateDirectory(appDataDir);
+                  customStoreFile = Path.Combine(appDataDir, "custom_extensions.txt");
+
+                  presetExtensions = new List<ExtensionItem> {
+                      new ExtensionItem { Id = "majdfhpaihoncoakbjgbdhglocklcgno", Name = "Free VPN for Chrome - VeePN", IsCustom = false },
+                      new ExtensionItem { Id = "eppiocemhmnlbhjplcgkofciiegomcon", Name = "Urban VPN Proxy", IsCustom = false },
+                      new ExtensionItem { Id = "cfhdojbkjhnklbpkdaibdccddilifddb", Name = "Adblock Plus - Free Ad Blocker", IsCustom = false }
+                  };
+
+                  LoadCustomExtensions();
+                  InitializeUI();
+                  PopulateTargets();
+                  RefreshAllLists();
+              }
+
+              private void InitializeUI() {
+                  this.Text = "Chrome Extension Manager (Normal On/Off Mode)";
+                  this.Size = new Size(680, 610);
+                  this.BackColor = Color.FromArgb(244, 246, 250);
+                  this.FormBorderStyle = FormBorderStyle.FixedSingle;
+                  this.MaximizeBox = false;
+                  this.StartPosition = FormStartPosition.CenterScreen;
+                  this.Font = new Font("Segoe UI", 9.5f);
+
+                  Panel pnlHeader = new Panel {
+                      Dock = DockStyle.Top,
+                      Height = 68,
+                      BackColor = Color.FromArgb(24, 34, 56)
+                  };
+
+                  Label lblHeaderTitle = new Label {
+                      Text = "Chrome Extension Manager",
+                      ForeColor = Color.White,
+                      Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                      Location = new Point(20, 10),
+                      AutoSize = true
+                  };
+
+                  Label lblHeaderSub = new Label {
+                      Text = "Normal install (Toggle On/Off freely in Chrome Settings) • Main Chrome + All Profiles",
+                      ForeColor = Color.FromArgb(180, 198, 224),
+                      Font = new Font("Segoe UI", 8.5f),
+                      Location = new Point(22, 39),
+                      AutoSize = true
+                  };
+
+                  pnlHeader.Controls.AddRange(new Control[] { lblHeaderTitle, lblHeaderSub });
+                  this.Controls.Add(pnlHeader);
+
+                  Panel pnlTargetBar = new Panel {
+                      Location = new Point(18, 80),
+                      Size = new Size(628, 44),
+                      BackColor = Color.White
+                  };
+                  pnlTargetBar.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, pnlTargetBar.ClientRectangle, Color.FromArgb(220, 226, 235), ButtonBorderStyle.Solid);
+
+                  Label lblTarget = new Label {
+                      Text = "Target Browser / Profiles:",
+                      Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                      ForeColor = Color.FromArgb(40, 50, 70),
+                      Location = new Point(12, 12),
+                      AutoSize = true
+                  };
+
+                  cmbTarget = new ComboBox {
+                      Location = new Point(185, 9),
+                      Width = 345,
+                      DropDownStyle = ComboBoxStyle.DropDownList,
+                      Font = new Font("Segoe UI", 9.5f)
+                  };
+                  cmbTarget.SelectedIndexChanged += (s, e) => RefreshAllLists();
+
+                  btnRefresh = new Button {
+                      Text = "Refresh",
+                      Location = new Point(540, 8),
+                      Size = new Size(76, 27),
+                      BackColor = Color.FromArgb(235, 240, 248),
+                      ForeColor = Color.FromArgb(30, 58, 138),
+                      FlatStyle = FlatStyle.Flat,
+                      Cursor = Cursors.Hand
+                  };
+                  btnRefresh.FlatAppearance.BorderSize = 0;
+                  btnRefresh.Click += (s, e) => { PopulateTargets(); RefreshAllLists(); };
+
+                  pnlTargetBar.Controls.AddRange(new Control[] { lblTarget, cmbTarget, btnRefresh });
+                  this.Controls.Add(pnlTargetBar);
+
+                  Label lblSec1 = new Label {
+                      Text = "Optional Extensions (Click Install or Uninstall)",
+                      Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                      ForeColor = Color.FromArgb(30, 41, 59),
+                      Location = new Point(20, 134),
+                      AutoSize = true
+                  };
+                  this.Controls.Add(lblSec1);
+
+                  pnlPresetList = new Panel {
+                      Location = new Point(18, 158),
+                      Size = new Size(628, 130),
+                      BackColor = Color.White,
+                      AutoScroll = true
+                  };
+                  pnlPresetList.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, pnlPresetList.ClientRectangle, Color.FromArgb(220, 226, 235), ButtonBorderStyle.Solid);
+                  this.Controls.Add(pnlPresetList);
+
+                  Label lblSec2 = new Label {
+                      Text = "Add Custom Chrome Web Store Links / IDs (Paste 1 to 10+ links, one per line)",
+                      Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                      ForeColor = Color.FromArgb(30, 41, 59),
+                      Location = new Point(20, 300),
+                      AutoSize = true
+                  };
+                  this.Controls.Add(lblSec2);
+
+                  txtCustomLinks = new TextBox {
+                      Location = new Point(18, 324),
+                      Size = new Size(475, 68),
+                      Multiline = true,
+                      ScrollBars = ScrollBars.Vertical,
+                      Font = new Font("Consolas", 9f),
+                      BackColor = Color.White
+                  };
+                  this.Controls.Add(txtCustomLinks);
+
+                  btnInstallCustom = new Button {
+                      Text = "Install Custom\nLinks",
+                      Location = new Point(502, 324),
+                      Size = new Size(144, 68),
+                      BackColor = Color.FromArgb(22, 163, 74),
+                      ForeColor = Color.White,
+                      Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                      FlatStyle = FlatStyle.Flat,
+                      Cursor = Cursors.Hand
+                  };
+                  btnInstallCustom.FlatAppearance.BorderSize = 0;
+                  btnInstallCustom.Click += BtnInstallCustom_Click;
+                  this.Controls.Add(btnInstallCustom);
+
+                  Label lblSec3 = new Label {
+                      Text = "Custom Added Extensions (Manage / Uninstall)",
+                      Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                      ForeColor = Color.FromArgb(71, 85, 105),
+                      Location = new Point(20, 402),
+                      AutoSize = true
+                  };
+                  this.Controls.Add(lblSec3);
+
+                  pnlCustomList = new Panel {
+                      Location = new Point(18, 424),
+                      Size = new Size(628, 105),
+                      BackColor = Color.White,
+                      AutoScroll = true
+                  };
+                  pnlCustomList.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, pnlCustomList.ClientRectangle, Color.FromArgb(220, 226, 235), ButtonBorderStyle.Solid);
+                  this.Controls.Add(pnlCustomList);
+
+                  lblStatus = new Label {
+                      Text = "Ready (Clear Data & Buster are force-installed & active in Chrome).",
+                      Location = new Point(20, 540),
+                      Size = new Size(626, 26),
+                      ForeColor = Color.FromArgb(51, 65, 85),
+                      Font = new Font("Segoe UI", 9f)
+                  };
+                  this.Controls.Add(lblStatus);
+              }
+
+              private void PopulateTargets() {
+                  string prev = cmbTarget.SelectedItem != null ? cmbTarget.SelectedItem.ToString() : "";
+                  cmbTarget.Items.Clear();
+
+                  int profCount = GetCreatedProfileFolders().Count;
+                  cmbTarget.Items.Add("Main Chrome + All Created Profiles (" + profCount + " profiles)");
+                  cmbTarget.Items.Add("Main Chrome Only (Default)");
+
+                  foreach (string dir in GetCreatedProfileFolders()) {
+                      cmbTarget.Items.Add("Profile: " + Path.GetFileName(dir));
+                  }
+
+                  if (!string.IsNullOrEmpty(prev) && cmbTarget.Items.Contains(prev)) {
+                      cmbTarget.SelectedItem = prev;
+                  } else {
+                      cmbTarget.SelectedIndex = 0;
+                  }
+              }
+
+              private List<string> GetCreatedProfileFolders() {
+                  List<string> list = new List<string>();
+                  if (Directory.Exists(profilesRoot)) {
+                      var dirs = Directory.GetDirectories(profilesRoot, "Profile_*")
+                          .OrderBy(d => {
+                              int n;
+                              string numPart = Path.GetFileName(d).Replace("Profile_", "");
+                              return int.TryParse(numPart, out n) ? n : 999999;
+                          });
+                      list.AddRange(dirs);
+                  }
+                  return list;
+              }
+
+              private string GetMainChromeUserDataDir() {
+                  return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\User Data");
+              }
+
+              private List<string> GetSelectedUserDataDirs() {
+                  List<string> targets = new List<string>();
+                  string sel = cmbTarget.SelectedItem != null ? cmbTarget.SelectedItem.ToString() : "";
+
+                  if (sel.StartsWith("Main Chrome + All")) {
+                      targets.Add(GetMainChromeUserDataDir());
+                      targets.AddRange(GetCreatedProfileFolders());
+                  } else if (sel.StartsWith("Main Chrome Only")) {
+                      targets.Add(GetMainChromeUserDataDir());
+                  } else if (sel.StartsWith("Profile: ")) {
+                      string pName = sel.Replace("Profile: ", "").Trim();
+                      string fullPath = Path.Combine(profilesRoot, pName);
+                      if (Directory.Exists(fullPath)) targets.Add(fullPath);
+                  }
+                  return targets;
+              }
+
+              private bool IsExtensionInstalled(string extId) {
+                  try {
+                      using (RegistryKey rk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Google\Chrome\Extensions\" + extId)) {
+                          if (rk != null) return true;
+                      }
+                      using (RegistryKey rk32 = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Google\Chrome\Extensions\" + extId)) {
+                          if (rk32 != null) return true;
+                      }
+                      using (RegistryKey rkUser = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Google\Chrome\Extensions\" + extId)) {
+                          if (rkUser != null) return true;
+                      }
+                  } catch { }
+
+                  foreach (string userDataDir in GetSelectedUserDataDirs()) {
+                      string extFolder = Path.Combine(userDataDir, @"Default\Extensions\" + extId);
+                      if (Directory.Exists(extFolder)) return true;
+
+                      string extJson = Path.Combine(userDataDir, @"External Extensions\" + extId + ".json");
+                      if (File.Exists(extJson)) return true;
+                  }
+                  return false;
+              }
+
+              private void InstallExtension(ExtensionItem item) {
+                  try {
+                      bool regSuccess = false;
+                      try {
+                          using (RegistryKey rk = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Google\Chrome\Extensions\" + item.Id)) {
+                              if (rk != null) {
+                                  rk.SetValue("update_url", UpdateUrl, RegistryValueKind.String);
+                                  regSuccess = true;
+                              }
+                          }
+                          using (RegistryKey rk32 = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\WOW6432Node\Google\Chrome\Extensions\" + item.Id)) {
+                              if (rk32 != null) {
+                                  rk32.SetValue("update_url", UpdateUrl, RegistryValueKind.String);
+                              }
+                          }
+                      } catch {
+                          using (RegistryKey rkUser = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Google\Chrome\Extensions\" + item.Id)) {
+                              if (rkUser != null) {
+                                  rkUser.SetValue("update_url", UpdateUrl, RegistryValueKind.String);
+                                  regSuccess = true;
+                              }
+                          }
+                      }
+
+                      string jsonContent = "{\n  \"external_update_url\": \"" + UpdateUrl + "\"\n}";
+                      foreach (string userDataDir in GetSelectedUserDataDirs()) {
+                          try {
+                              string extDir = Path.Combine(userDataDir, "External Extensions");
+                              Directory.CreateDirectory(extDir);
+                              File.WriteAllText(Path.Combine(extDir, item.Id + ".json"), jsonContent, Encoding.UTF8);
+                          } catch { }
+                      }
+
+                      lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                      lblStatus.Text = "Installed: " + item.Name + (regSuccess ? " (Close & reopen Chrome to load)" : "");
+                  } catch (Exception ex) {
+                      lblStatus.ForeColor = Color.Red;
+                      lblStatus.Text = "Install error: " + ex.Message;
+                  }
+              }
+
+              private void UninstallExtension(ExtensionItem item) {
+                  try {
+                      try { Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Google\Chrome\Extensions\" + item.Id, false); } catch { }
+                      try { Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\WOW6432Node\Google\Chrome\Extensions\" + item.Id, false); } catch { }
+                      try { Registry.CurrentUser.DeleteSubKeyTree(@"SOFTWARE\Google\Chrome\Extensions\" + item.Id, false); } catch { }
+
+                      foreach (string userDataDir in GetSelectedUserDataDirs()) {
+                          try {
+                              string extJson = Path.Combine(userDataDir, @"External Extensions\" + item.Id + ".json");
+                              if (File.Exists(extJson)) File.Delete(extJson);
+
+                              string extFolder = Path.Combine(userDataDir, @"Default\Extensions\" + item.Id);
+                              if (Directory.Exists(extFolder)) Directory.Delete(extFolder, true);
+                          } catch { }
+                      }
+
+                      lblStatus.ForeColor = Color.FromArgb(220, 38, 38);
+                      lblStatus.Text = "Uninstalled: " + item.Name + " (Close & reopen Chrome if open)";
+                  } catch (Exception ex) {
+                      lblStatus.ForeColor = Color.Red;
+                      lblStatus.Text = "Uninstall error: " + ex.Message;
+                  }
+              }
+
+              private void RefreshAllLists() {
+                  RenderExtensionRows(pnlPresetList, presetExtensions, false);
+                  RenderExtensionRows(pnlCustomList, customExtensions, true);
+              }
+
+              private void RenderExtensionRows(Panel container, List<ExtensionItem> items, bool isCustomSection) {
+                  container.SuspendLayout();
+                  container.Controls.Clear();
+
+                  if (items.Count == 0) {
+                      Label lblEmpty = new Label {
+                          Text = isCustomSection ? "No custom links added yet. Paste links above and click Install Custom Links." : "No extensions.",
+                          ForeColor = Color.Gray,
+                          Location = new Point(14, 14),
+                          AutoSize = true
+                      };
+                      container.Controls.Add(lblEmpty);
+                      container.ResumeLayout();
+                      return;
+                  }
+
+                  int y = 6;
+                  int rowWidth = container.Width - 26;
+
+                  foreach (var item in items) {
+                      bool installed = IsExtensionInstalled(item.Id);
+
+                      Panel row = new Panel {
+                          Location = new Point(6, y),
+                          Size = new Size(rowWidth, 34),
+                          BackColor = installed ? Color.FromArgb(240, 253, 244) : Color.FromArgb(248, 250, 252)
+                      };
+                      row.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, row.ClientRectangle,
+                          installed ? Color.FromArgb(187, 247, 208) : Color.FromArgb(226, 232, 240), ButtonBorderStyle.Solid);
+
+                      Label lblDot = new Label {
+                          Text = "●",
+                          ForeColor = installed ? Color.FromArgb(22, 163, 74) : Color.FromArgb(148, 163, 184),
+                          Font = new Font("Segoe UI", 10f),
+                          Location = new Point(8, 7),
+                          AutoSize = true
+                      };
+
+                      Label lblName = new Label {
+                          Text = item.Name,
+                          Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                          ForeColor = Color.FromArgb(30, 41, 59),
+                          Location = new Point(28, 8),
+                          Size = new Size(rowWidth - 155, 20),
+                          AutoEllipsis = true
+                      };
+
+                      Button btnAction = new Button {
+                          Text = installed ? "Uninstall" : "Install",
+                          Location = new Point(rowWidth - 118, 4),
+                          Size = new Size(isCustomSection ? 82 : 108, 26),
+                          BackColor = installed ? Color.FromArgb(220, 38, 38) : Color.FromArgb(37, 99, 235),
+                          ForeColor = Color.White,
+                          Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                          FlatStyle = FlatStyle.Flat,
+                          Cursor = Cursors.Hand
+                      };
+                      btnAction.FlatAppearance.BorderSize = 0;
+
+                      ExtensionItem captured = item;
+                      btnAction.Click += (s, e) => {
+                          if (IsExtensionInstalled(captured.Id)) {
+                              UninstallExtension(captured);
+                          } else {
+                              InstallExtension(captured);
+                          }
+                          RefreshAllLists();
+                      };
+
+                      row.Controls.AddRange(new Control[] { lblDot, lblName, btnAction });
+
+                      if (isCustomSection) {
+                          Button btnRemove = new Button {
+                              Text = "✕",
+                              Location = new Point(rowWidth - 32, 4),
+                              Size = new Size(26, 26),
+                              BackColor = Color.FromArgb(226, 232, 240),
+                              ForeColor = Color.FromArgb(71, 85, 105),
+                              FlatStyle = FlatStyle.Flat,
+                              Cursor = Cursors.Hand
+                          };
+                          btnRemove.FlatAppearance.BorderSize = 0;
+                          btnRemove.Click += (s, e) => {
+                              UninstallExtension(captured);
+                              customExtensions.RemoveAll(x => x.Id == captured.Id);
+                              SaveCustomExtensions();
+                              RefreshAllLists();
+                          };
+                          row.Controls.Add(btnRemove);
+                      }
+
+                      container.Controls.Add(row);
+                      y += 37;
+                  }
+
+                  container.ResumeLayout();
+              }
+
+              private async void BtnInstallCustom_Click(object sender, EventArgs e) {
+                  string raw = txtCustomLinks.Text.Trim();
+                  if (string.IsNullOrEmpty(raw)) {
+                      MessageBox.Show("Pehle kam az kam 1 Chrome Web Store link ya Extension ID paste karein.", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                      return;
+                  }
+
+                  string[] lines = raw.Split(new[] { '\r', '\n', ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                  List<string> foundIds = new List<string>();
+
+                  foreach (string line in lines) {
+                      string id = ExtractExtensionId(line.Trim());
+                      if (!string.IsNullOrEmpty(id) && !foundIds.Contains(id)) {
+                          foundIds.Add(id);
+                      }
+                  }
+
+                  if (foundIds.Count == 0) {
+                      MessageBox.Show("Koi valid Chrome Extension Link ya 32-letter ID nahi mili.", "Invalid Link", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                      return;
+                  }
+
+                  btnInstallCustom.Enabled = false;
+                  lblStatus.ForeColor = Color.FromArgb(37, 99, 235);
+                  lblStatus.Text = "Fetching extension names & installing (" + foundIds.Count + ")...";
+
+                  foreach (string id in foundIds) {
+                      string realName = await FetchExtensionNameAsync(id);
+                      ExtensionItem existingPreset = presetExtensions.FirstOrDefault(x => x.Id == id);
+                      if (existingPreset != null) {
+                          InstallExtension(existingPreset);
+                          continue;
+                      }
+
+                      ExtensionItem existingCustom = customExtensions.FirstOrDefault(x => x.Id == id);
+                      if (existingCustom == null) {
+                          existingCustom = new ExtensionItem { Id = id, Name = realName, IsCustom = true };
+                          customExtensions.Add(existingCustom);
+                      } else {
+                          existingCustom.Name = realName;
+                      }
+                      InstallExtension(existingCustom);
+                  }
+
+                  SaveCustomExtensions();
+                  txtCustomLinks.Clear();
+                  RefreshAllLists();
+                  btnInstallCustom.Enabled = true;
+                  lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                  lblStatus.Text = foundIds.Count + " custom extension(s) installed! Close & reopen Chrome to use them.";
+              }
+
+              private string ExtractExtensionId(string input) {
+                  if (Regex.IsMatch(input, "^[a-p]{32}$", RegexOptions.IgnoreCase)) {
+                      return input.ToLower();
+                  }
+                  Match m = Regex.Match(input, @"/([a-p]{32})(?:[/?#]|$)", RegexOptions.IgnoreCase);
+                  if (m.Success) {
+                      return m.Groups[1].Value.ToLower();
+                  }
+                  return null;
+              }
+
+              private Task<string> FetchExtensionNameAsync(string extId) {
+                  return Task.Run(() => {
+                      try {
+                          using (WebClient wc = new WebClient()) {
+                              wc.Encoding = Encoding.UTF8;
+                              wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+                              string html = wc.DownloadString("https://chromewebstore.google.com/detail/" + extId);
+                              Match m = Regex.Match(html, @"<title>(.*?)\s*-\s*Chrome Web Store</title>", RegexOptions.IgnoreCase);
+                              if (m.Success) {
+                                  string title = WebUtility.HtmlDecode(m.Groups[1].Value).Trim();
+                                  if (!string.IsNullOrEmpty(title)) return title;
+                              }
+                          }
+                      } catch { }
+                      return "Custom Extension";
+                  });
+              }
+
+              private void LoadCustomExtensions() {
+                  customExtensions.Clear();
+                  if (!File.Exists(customStoreFile)) return;
+                  foreach (string line in File.ReadAllLines(customStoreFile, Encoding.UTF8)) {
+                      string[] parts = line.Split('|');
+                      if (parts.Length >= 2 && parts[0].Length == 32) {
+                          customExtensions.Add(new ExtensionItem { Id = parts[0].Trim(), Name = parts[1].Trim(), IsCustom = true });
+                      }
+                  }
+              }
+
+              private void SaveCustomExtensions() {
+                  List<string> lines = new List<string>();
+                  foreach (var item in customExtensions) {
+                      lines.Add(item.Id + "|" + item.Name);
+                  }
+                  File.WriteAllLines(customStoreFile, lines, Encoding.UTF8);
+              }
+
+              [STAThread]
+              public static void Main() {
+                  Application.EnableVisualStyles();
+                  Application.SetCompatibleTextRenderingDefault(false);
+                  Application.Run(new ChromeExtensionManagerForm());
+              }
+          }
+          '@
+          Set-Content -Path "C:\ce.cs" -Value $extCs -Encoding UTF8
+          & $csc /nologo /target:winexe /out:"$desktop\Chrome_Extensions.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll "C:\ce.cs"
+          if ($LASTEXITCODE -ne 0) { throw "Chrome_Extensions.exe failed" }
+
+          # 4. Discord_Backup.exe
+          $backupCs = @'
+          using System;
+          using System.Diagnostics;
+          using System.Drawing;
+          using System.IO;
+          using System.Threading.Tasks;
+          using System.Windows.Forms;
+          using Microsoft.Win32;
+
+          public class DiscordAutoBackupForm : Form {
+              private TextBox txtFilePath;
+              private Button btnBrowse;
+              private NumericUpDown numMinutesBefore;
+              private Button btnToggleSchedule;
+              private Button btnDirectSelectUpload;
+              private Label lblRemaining;
+              private Label lblTargetSend;
+              private Label lblStatus;
+              private Timer countdownTimer;
+
+              private DateTime rdpEndUtc;
+              private bool isArmed = false;
+              private bool alreadySent = false;
+
+              private const string WebhookUrl = "https://discord.com/api/webhooks/1568094406475645029/rl2bF7NQStf79NXvlRwBed1IXhnVYwNM_0Pc8elqq26Ec2lYsFT3JJ-iRJniW5CZm121";
+
+              public DiscordAutoBackupForm() {
+                  LoadRdpEndTime();
+                  InitializeUI();
+                  StartClock();
+              }
+
+              private void LoadRdpEndTime() {
+                  try {
+                      using (RegistryKey rk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\AhmadRDPHub")) {
+                          if (rk != null) {
+                              object sObj = rk.GetValue("StartUnix");
+                              object mObj = rk.GetValue("MaxMinutes");
+                              if (sObj != null) {
+                                  long startSec = Convert.ToInt64(sObj);
+                                  int maxMins = mObj != null ? Convert.ToInt32(mObj) : 360;
+                                  DateTime startUtc = DateTimeOffset.FromUnixTimeSeconds(startSec).UtcDateTime;
+                                  rdpEndUtc = startUtc.AddMinutes(maxMins);
+                                  return;
+                              }
+                          }
+                      }
+                  } catch { }
+                  rdpEndUtc = DateTime.UtcNow.AddMinutes(355);
+              }
+
+              private void InitializeUI() {
+                  this.Text = "GoFile + Discord Backup (Timer & Instant)";
+                  this.Size = new Size(525, 345);
+                  this.BackColor = Color.FromArgb(244, 246, 250);
+                  this.FormBorderStyle = FormBorderStyle.FixedSingle;
+                  this.MaximizeBox = false;
+                  this.StartPosition = FormStartPosition.CenterScreen;
+                  this.Font = new Font("Segoe UI", 9.5f);
+
+                  Panel pnlHeader = new Panel {
+                      Dock = DockStyle.Top,
+                      Height = 58,
+                      BackColor = Color.FromArgb(88, 101, 242)
+                  };
+
+                  Label lblTitle = new Label {
+                      Text = "GoFile Upload & Discord Link Sender",
+                      ForeColor = Color.White,
+                      Font = new Font("Segoe UI", 13f, FontStyle.Bold),
+                      Location = new Point(18, 8),
+                      AutoSize = true
+                  };
+
+                  Label lblSub = new Label {
+                      Text = "Mode 1: Auto-send before RDP ends  |  Mode 2: Select file & upload right now",
+                      ForeColor = Color.FromArgb(224, 231, 255),
+                      Font = new Font("Segoe UI", 8.5f),
+                      Location = new Point(19, 34),
+                      AutoSize = true
+                  };
+
+                  pnlHeader.Controls.AddRange(new Control[] { lblTitle, lblSub });
+                  this.Controls.Add(pnlHeader);
+
+                  btnDirectSelectUpload = new Button {
+                      Text = "Instant: Select File & Upload to GoFile + Send Link Now",
+                      Location = new Point(20, 70),
+                      Size = new Size(472, 36),
+                      BackColor = Color.FromArgb(37, 99, 235),
+                      ForeColor = Color.White,
+                      Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                      FlatStyle = FlatStyle.Flat,
+                      Cursor = Cursors.Hand
+                  };
+                  btnDirectSelectUpload.FlatAppearance.BorderSize = 0;
+                  btnDirectSelectUpload.Click += BtnDirectSelectUpload_Click;
+                  this.Controls.Add(btnDirectSelectUpload);
+
+                  Label lblFile = new Label {
+                      Text = "Timer Mode File (Auto-upload before RDP ends):",
+                      Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                      ForeColor = Color.FromArgb(30, 41, 59),
+                      Location = new Point(20, 116),
+                      AutoSize = true
+                  };
+                  this.Controls.Add(lblFile);
+
+                  txtFilePath = new TextBox {
+                      Location = new Point(20, 140),
+                      Width = 378,
+                      ReadOnly = true,
+                      BackColor = Color.White,
+                      Font = new Font("Segoe UI", 9f)
+                  };
+                  this.Controls.Add(txtFilePath);
+
+                  btnBrowse = new Button {
+                      Text = "Select...",
+                      Location = new Point(404, 138),
+                      Size = new Size(88, 27),
+                      BackColor = Color.FromArgb(71, 85, 105),
+                      ForeColor = Color.White,
+                      FlatStyle = FlatStyle.Flat,
+                      Cursor = Cursors.Hand
+                  };
+                  btnBrowse.FlatAppearance.BorderSize = 0;
+                  btnBrowse.Click += BtnBrowse_Click;
+                  this.Controls.Add(btnBrowse);
+
+                  Label lblMins = new Label {
+                      Text = "Upload before RDP ends (Minutes):",
+                      Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                      ForeColor = Color.FromArgb(30, 41, 59),
+                      Location = new Point(20, 176),
+                      AutoSize = true
+                  };
+                  this.Controls.Add(lblMins);
+
+                  numMinutesBefore = new NumericUpDown {
+                      Location = new Point(265, 174),
+                      Width = 65,
+                      Minimum = 2,
+                      Maximum = 60,
+                      Value = 10,
+                      Font = new Font("Segoe UI", 9.5f)
+                  };
+                  numMinutesBefore.ValueChanged += (s, e) => UpdateTimerLabels();
+                  this.Controls.Add(numMinutesBefore);
+
+                  lblRemaining = new Label {
+                      Text = "RDP Time Remaining: Calculating...",
+                      Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                      ForeColor = Color.FromArgb(15, 118, 110),
+                      Location = new Point(20, 204),
+                      AutoSize = true
+                  };
+                  this.Controls.Add(lblRemaining);
+
+                  lblTargetSend = new Label {
+                      Text = "Timer Status: Select a file to arm auto-upload",
+                      Font = new Font("Segoe UI", 8.5f),
+                      ForeColor = Color.FromArgb(71, 85, 105),
+                      Location = new Point(20, 224),
+                      AutoSize = true
+                  };
+                  this.Controls.Add(lblTargetSend);
+
+                  btnToggleSchedule = new Button {
+                      Text = "Set & Activate Timer Auto-Upload",
+                      Location = new Point(20, 250),
+                      Size = new Size(472, 34),
+                      BackColor = Color.FromArgb(22, 163, 74),
+                      ForeColor = Color.White,
+                      Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                      FlatStyle = FlatStyle.Flat,
+                      Cursor = Cursors.Hand
+                  };
+                  btnToggleSchedule.FlatAppearance.BorderSize = 0;
+                  btnToggleSchedule.Click += BtnToggleSchedule_Click;
+                  this.Controls.Add(btnToggleSchedule);
+
+                  lblStatus = new Label {
+                      Text = "Status: Ready (Choose Instant Upload or Timer Mode).",
+                      Location = new Point(20, 290),
+                      Size = new Size(472, 22),
+                      ForeColor = Color.FromArgb(51, 65, 85),
+                      Font = new Font("Segoe UI", 8.5f)
+                  };
+                  this.Controls.Add(lblStatus);
+              }
+
+              private async void BtnDirectSelectUpload_Click(object sender, EventArgs e) {
+                  using (OpenFileDialog ofd = new OpenFileDialog()) {
+                      ofd.Title = "Select File for Instant GoFile Upload & Discord Link";
+                      ofd.Filter = "All Files (*.*)|*.*";
+                      if (ofd.ShowDialog() == DialogResult.OK) {
+                          await UploadFileToGoFileAndDiscordAsync(ofd.FileName, "Instant Direct Upload");
+                      }
+                  }
+              }
+
+              private void BtnBrowse_Click(object sender, EventArgs e) {
+                  using (OpenFileDialog ofd = new OpenFileDialog()) {
+                      ofd.Title = "Select File for Timer Auto-Upload";
+                      ofd.Filter = "All Files (*.*)|*.*";
+                      if (ofd.ShowDialog() == DialogResult.OK) {
+                          txtFilePath.Text = ofd.FileName;
+                          alreadySent = false;
+                          isArmed = true;
+                          btnToggleSchedule.Text = "Timer Active (Click to Pause)";
+                          btnToggleSchedule.BackColor = Color.FromArgb(217, 119, 6);
+                          lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                          lblStatus.Text = "Timer Armed! Will upload " + numMinutesBefore.Value + " mins before RDP ends.";
+                          UpdateTimerLabels();
+                      }
+                  }
+              }
+
+              private void BtnToggleSchedule_Click(object sender, EventArgs e) {
+                  if (string.IsNullOrEmpty(txtFilePath.Text) || !File.Exists(txtFilePath.Text)) {
+                      BtnBrowse_Click(sender, e);
+                      return;
+                  }
+                  isArmed = !isArmed;
+                  if (isArmed) {
+                      alreadySent = false;
+                      btnToggleSchedule.Text = "Timer Active (Click to Pause)";
+                      btnToggleSchedule.BackColor = Color.FromArgb(217, 119, 6);
+                      lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                      lblStatus.Text = "Timer Armed! Will upload " + numMinutesBefore.Value + " mins before RDP ends.";
+                  } else {
+                      btnToggleSchedule.Text = "Set & Activate Timer Auto-Upload";
+                      btnToggleSchedule.BackColor = Color.FromArgb(22, 163, 74);
+                      lblStatus.ForeColor = Color.DimGray;
+                      lblStatus.Text = "Timer Paused.";
+                  }
+                  UpdateTimerLabels();
+              }
+
+              private void StartClock() {
+                  countdownTimer = new Timer();
+                  countdownTimer.Interval = 1000;
+                  countdownTimer.Tick += async (s, e) => {
+                      UpdateTimerLabels();
+                      if (isArmed && !alreadySent && !string.IsNullOrEmpty(txtFilePath.Text)) {
+                          TimeSpan left = rdpEndUtc - DateTime.UtcNow;
+                          if (left.TotalMinutes <= (double)numMinutesBefore.Value) {
+                              alreadySent = true;
+                              await UploadFileToGoFileAndDiscordAsync(txtFilePath.Text, "Auto Timer (" + numMinutesBefore.Value + " mins before RDP end)");
+                          }
+                      }
+                  };
+                  countdownTimer.Start();
+              }
+
+              private void UpdateTimerLabels() {
+                  TimeSpan left = rdpEndUtc - DateTime.UtcNow;
+                  if (left.TotalSeconds < 0) left = TimeSpan.Zero;
+
+                  lblRemaining.Text = string.Format("RDP Time Remaining: {0}h {1:D2}m {2:D2}s", (int)left.TotalHours, left.Minutes, left.Seconds);
+
+                  if (!isArmed || string.IsNullOrEmpty(txtFilePath.Text)) {
+                      lblTargetSend.Text = "Timer Status: Not active yet";
+                  } else if (alreadySent) {
+                      lblTargetSend.Text = "Timer Status: Completed! GoFile link sent to Discord.";
+                  } else {
+                      TimeSpan untilSend = left - TimeSpan.FromMinutes((double)numMinutesBefore.Value);
+                      if (untilSend.TotalSeconds < 0) untilSend = TimeSpan.Zero;
+                      lblTargetSend.Text = string.Format("Auto-upload in: {0}h {1:D2}m {2:D2}s ({3} mins before RDP ends)",
+                          (int)untilSend.TotalHours, untilSend.Minutes, untilSend.Seconds, numMinutesBefore.Value);
+                  }
+              }
+
+              private async Task UploadFileToGoFileAndDiscordAsync(string filePath, string modeLabel) {
+                  if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) {
+                      MessageBox.Show("File nahi mili!", "Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                      return;
+                  }
+
+                  btnDirectSelectUpload.Enabled = false;
+                  btnToggleSchedule.Enabled = false;
+                  lblStatus.ForeColor = Color.FromArgb(37, 99, 235);
+                  lblStatus.Text = "Uploading to GoFile & sending link to Discord...";
+
+                  try {
+                      string tempCopy = Path.Combine(Path.GetTempPath(), Path.GetFileName(filePath));
+                      File.Copy(filePath, tempCopy, true);
+
+                      FileInfo fi = new FileInfo(tempCopy);
+                      double sizeKB = Math.Round(fi.Length / 1024.0, 1);
+
+                      string linkOut = await Task.Run(() => {
+                          string psPath = Path.Combine(Path.GetTempPath(), "gofile_discord_upload.ps1");
+                          string psScript =
+                              "$ErrorActionPreference = 'Stop';\r\n" +
+                              "$srvRes = Invoke-RestMethod -Uri 'https://api.gofile.io/servers';\r\n" +
+                              "$srv = $srvRes.data.servers[0].name;\r\n" +
+                              "$upRaw = curl.exe -s -F \"file=@" + tempCopy.Replace("\"", "\\\"") + "\" \"https://$srv.gofile.io/contents/uploadfile\";\r\n" +
+                              "$upJson = $upRaw | ConvertFrom-Json;\r\n" +
+                              "if ($upJson.status -ne 'ok') { throw 'GoFile upload failed' };\r\n" +
+                              "$link = $upJson.data.downloadPage;\r\n" +
+                              "$msg = \"**📁 " + modeLabel.Replace("\"", "'") + "**`n**📄 File:** `" + fi.Name.Replace("\"", "'") + "` (" + sizeKB + " KB)`n**🔗 Download Link:** $link\";\r\n" +
+                              "$payload = @{ content = $msg } | ConvertTo-Json;\r\n" +
+                              "Invoke-RestMethod -Uri '" + WebhookUrl + "' -Method Post -ContentType 'application/json' -Body $payload | Out-Null;\r\n" +
+                              "Write-Output $link;\r\n";
+
+                          File.WriteAllText(psPath, psScript, System.Text.Encoding.UTF8);
+                          ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + psPath + "\"") {
+                              RedirectStandardOutput = true,
+                              RedirectStandardError = true,
+                              UseShellExecute = false,
+                              CreateNoWindow = true
+                          };
+                          Process p = Process.Start(psi);
+                          string stdOut = p.StandardOutput.ReadToEnd().Trim();
+                          string stdErr = p.StandardError.ReadToEnd().Trim();
+                          p.WaitForExit();
+                          try { File.Delete(psPath); } catch { }
+                          if (p.ExitCode != 0 || string.IsNullOrEmpty(stdOut)) {
+                              throw new Exception(string.IsNullOrEmpty(stdErr) ? "Upload failed" : stdErr);
+                          }
+                          return stdOut;
+                      });
+
+                      try { File.Delete(tempCopy); } catch { }
+
+                      lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                      lblStatus.Text = "Sent Link to Discord: " + linkOut;
+                  } catch (Exception ex) {
+                      lblStatus.ForeColor = Color.Red;
+                      lblStatus.Text = "Error: " + ex.Message;
+                  }
+
+                  btnDirectSelectUpload.Enabled = true;
+                  btnToggleSchedule.Enabled = true;
+              }
+
+              [STAThread]
+              public static void Main() {
+                  Application.EnableVisualStyles();
+                  Application.SetCompatibleTextRenderingDefault(false);
+                  Application.Run(new DiscordAutoBackupForm());
+              }
+          }
+          '@
+          Set-Content -Path "C:\dbk.cs" -Value $backupCs -Encoding UTF8
+          & $csc /nologo /target:winexe /out:"$desktop\Discord_Backup.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll "C:\dbk.cs"
+          if ($LASTEXITCODE -ne 0) { throw "Discord_Backup.exe failed" }
+
+          Remove-Item "C:\cp.cs", "C:\db.cs", "C:\ce.cs", "C:\dbk.cs" -Force -ErrorAction SilentlyContinue
+          Write-Host "All 4 EXE tools built cleanly!"
+
+      - name: Get AnyDesk ID After Browsers Setup
+        shell: pwsh
+        run: |
+          Write-Host "Getting AnyDesk ID..."
+          $anydeskId = cmd.exe /c "C:\AnyDesk\AnyDesk.exe --get-id"
+          echo "ANYDESK_ID=$anydeskId" >> $env:GITHUB_ENV
+
+      - name: Save AnyDesk ID to GitHub Variable
+        shell: pwsh
+        run: |
+          $token = "${{ secrets.GH_PAT }}".Trim()
+          $headers = @{
+              Authorization = "Bearer $token"
+              Accept        = "application/vnd.github+json"
+          }
+          $varUrl  = "https://api.github.com/repos/${{ github.repository }}/actions/variables/ANYDESK_LIST"
+          $runsUrl = "https://api.github.com/repos/${{ github.repository }}/actions/runs?status=in_progress"
+
+          $res = Invoke-RestMethod -Uri $varUrl -Headers $headers
+          $activeRuns = Invoke-RestMethod -Uri $runsUrl -Headers $headers
+          $activeIds = @($activeRuns.workflow_runs | ForEach-Object { "$($_.id)" })
+
+          $map = @{}
+          if ($res.value -and $res.value -ne "{}") {
+              $obj = $res.value | ConvertFrom-Json
+              $obj.PSObject.Properties | ForEach-Object {
+                  if ($activeIds -contains $_.Name) {
+                      $map[$_.Name] = $_.Value
+                  }
+              }
+          }
+          $map["$env:GITHUB_RUN_ID"] = "$($env:ANYDESK_ID)".Trim()
+          $body = @{ name = "ANYDESK_LIST"; value = ($map | ConvertTo-Json -Compress) } | ConvertTo-Json
+          Invoke-RestMethod -Uri $varUrl -Method Patch -Headers $headers -Body $body -ContentType "application/json"
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=rdp-${{ github.run_number }} --accept-routes
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-Object -First 1)
+              if ($tsIP) { $tsIP = $tsIP.Trim() }
+              if (-not $tsIP) { Start-Sleep -Seconds 5 }
+              $retries++
+          }
+          if (-not $tsIP) { Write-Error "Tailscale IP not assigned. Exiting."; exit 1 }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Save Tailscale IP to GitHub Variable
+        shell: pwsh
+        run: |
+          $token = "${{ secrets.GH_PAT }}".Trim()
+          $headers = @{
+              Authorization = "Bearer $token"
+              Accept        = "application/vnd.github+json"
+          }
+          $baseVarsUrl = "https://api.github.com/repos/${{ github.repository }}/actions/variables"
+          $varUrl      = "$baseVarsUrl/RDP_IP_LIST"
+          $runsUrl     = "https://api.github.com/repos/${{ github.repository }}/actions/runs?status=in_progress"
+
+          $activeRuns = Invoke-RestMethod -Uri $runsUrl -Headers $headers
+          $activeIds  = @($activeRuns.workflow_runs | ForEach-Object { "$($_.id)" })
+
+          $map = @{}
+          $exists = $false
+          try {
+              $res = Invoke-RestMethod -Uri $varUrl -Headers $headers -Method Get
+              $exists = $true
+              if ($res.value -and $res.value -ne "{}") {
+                  $obj = $res.value | ConvertFrom-Json
+                  $obj.PSObject.Properties | ForEach-Object {
+                      if ($activeIds -contains $_.Name) {
+                          $map[$_.Name] = $_.Value
+                      }
+                  }
+              }
+          } catch {}
+
+          $map["$env:GITHUB_RUN_ID"] = "$($env:TAILSCALE_IP)".Trim()
+          $body = @{ name = "RDP_IP_LIST"; value = ($map | ConvertTo-Json -Compress) } | ConvertTo-Json
+
+          if ($exists) {
+              Invoke-RestMethod -Uri $varUrl -Method Patch -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+          } else {
+              Invoke-RestMethod -Uri $baseVarsUrl -Method Post -Headers $headers -Body $body -ContentType "application/json" | Out-Null
+          }
+
+      - name: Verify RDP Accessibility
+        run: |
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) { Write-Error "TCP connection failed"; exit 1 }
+
+      - name: Send Details to Discord
+        shell: pwsh
+        run: |
+          $webhookUrl = "https://discord.com/api/webhooks/1568094406475645029/rl2bF7NQStf79NXvlRwBed1IXhnVYwNM_0Pc8elqq26Ec2lYsFT3JJ-iRJniW5CZm121"
+
+          $msg = "**✅ RDP is Ready!**`n`n"
+          $msg += "**🌐 Tailscale IP:** $env:TAILSCALE_IP`n"
+          $msg += "**👤 RDP Username:** runneradmin`n"
+          $msg += "**🔑 RDP Password:** 1`n`n"
+          $msg += "**🖥️ AnyDesk ID:** $env:ANYDESK_ID`n"
+          $msg += "**🔑 AnyDesk Pass:** 1233aassA@"
+
+          $payload = @{ content = $msg } | ConvertTo-Json
+          Invoke-RestMethod -Uri $webhookUrl -Method Post -ContentType "application/json" -Body $payload
+
+      - name: Maintain Connection
+        shell: pwsh
+        run: |
+          $code = '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'
+          $win = Add-Type -MemberDefinition $code -Name "Win32ShowWindow" -Namespace Win32Functions -PassThru
+          Get-Process -Name "cmd", "pwsh", "powershell", "conhost", "WindowsTerminal" -ErrorAction SilentlyContinue | ForEach-Object {
+              if ($_.MainWindowHandle -ne 0) {
+                  $win::ShowWindow($_.MainWindowHandle, 0) | Out-Null
+              }
+          }
+
+          Write-Host "`n=== CONNECTION INFO ==="
+          Write-Host "RDP Address: $env:TAILSCALE_IP"
+          Write-Host "RDP Username: runneradmin"
+          Write-Host "RDP Password: 1"
+          Write-Host "-----------------------"
+          Write-Host "AnyDesk ID: $env:ANYDESK_ID"
+          Write-Host "AnyDesk Pass: 1233aassA@"
+          Write-Host "=======================`n"
+
+          for ($i = 0; $i -lt 71; $i++) {
+              Write-Host "[$(Get-Date)] RDP & AnyDesk Active"
+              Start-Sleep -Seconds 300
+          }
